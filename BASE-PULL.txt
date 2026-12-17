@@ -1,0 +1,49 @@
+(
+set -euo pipefail
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C
+payload=$(
+cat <<'CENTER01_PREREQ_BODY'
+(
+set -euo pipefail
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C
+test "$(id -u)" = 0 || { echo CENTER01_PREREQ_STOP=NOT_ROOT; exit 1; }
+pin=$(ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub -E sha256 2>/dev/null | awk '{print $2}') ||
+    { echo CENTER01_PREREQ_STOP=HOST_PIN; exit 1; }
+test "$pin" = SHA256:hrd7FErTiLjMyTBERviNDBgIVdoZCfaT7nNSeH2viBE ||
+    { echo CENTER01_PREREQ_STOP=HOST_PIN; exit 1; }
+test "$(uname -m)" = x86_64
+ref=docker.io/library/python@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
+dock=(docker --host unix:///var/run/docker.sock)
+store=$(timeout 5s "${dock[@]}" info --format '{{.DockerRootDir}}')
+[[ "$store" =~ ^/[a-zA-Z0-9_./-]+$ && -d "$store" ]] || { echo CENTER01_BASE_STOP=STORE; exit 1; }
+free=$(df -Pm -- "$store" | awk 'NR==2 && $4 ~ /^[0-9]+$/ {print $4}')
+[[ "$free" =~ ^[0-9]+$ && "$free" -ge 512 ]] || { echo CENTER01_BASE_STOP=SPACE; exit 1; }
+digest=${ref##*@}
+rows=$(timeout 5s "${dock[@]}" image ls --digests --no-trunc \
+    --format '{{.Repository}}@{{.Digest}}' python)
+if grep -Fxq -e "python@$digest" -e "docker.io/library/python@$digest" <<< "$rows"; then
+    echo CENTER01_BASE_ACTION=ALREADY_PRESENT
+else
+    echo CENTER01_BASE_ACTION=PULL_ONE
+    timeout 300s "${dock[@]}" image pull --platform linux/amd64 "$ref" || { echo CENTER01_BASE_STOP=PULL; exit 1; }
+fi
+record=$(timeout 5s "${dock[@]}" image inspect \
+    --format '{{.Os}}/{{.Architecture}} {{.Id}}' "$ref")
+[[ "$record" =~ ^linux/amd64\ sha256:[a-f0-9]{64}$ ]]
+rows=$(timeout 5s "${dock[@]}" image ls --digests --no-trunc \
+    --format '{{.Repository}}@{{.Digest}}' python)
+grep -Fxq -e "python@$digest" -e "docker.io/library/python@$digest" <<< "$rows"
+printf 'CENTER01_BASE_VERIFY=PASS %s %s\n' "$record" "$digest"
+)
+CENTER01_PREREQ_BODY
+printf '.'
+)
+payload=${payload%.}
+read -r actual _ < <(printf '%s' "$payload" | sha256sum)
+if [[ "$actual" != '06b81d81c9a6406a54b8620da47fd0a65742bc2ae05e2715c9bfeecf5cac6d96' ]]; then
+    echo CENTER01_PREREQ_STOP=PAYLOAD_DIGEST
+    exit 1
+fi
+echo CENTER01_PREREQ_PAYLOAD=PASS
+/bin/bash -c "$payload"
+)
